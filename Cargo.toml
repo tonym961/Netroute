@@ -1,0 +1,23 @@
+[package]
+name = "netroute-manager"
+version = "0.1.0"
+edition = "2021"
+authors = ["Antonino Miccio"]
+description = "Utility GUI (egui) per gestire rotte e metriche di rete, ZeroTier-aware — Windows e macOS"
+
+[dependencies]
+eframe = "0.29"
+
+[target.'cfg(windows)'.dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+strip = true
+
+# Metadati per cargo-bundle (macOS .app).
+[package.metadata.bundle]
+name = "NetRoute Manager"
+identifier = "com.netroute.manager"
+short_description = "Gestione rotte e metriche di rete"
+category = "public.app-category.utilities"

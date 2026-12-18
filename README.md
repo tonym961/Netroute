@@ -1,0 +1,29 @@
+# NetRoute Manager
+
+Utility GUI (Rust + egui) per Windows e macOS: mostra rotte e metriche, dice **quale rotta vince** verso un IP (locale o ZeroTier) e aggiunge/rimuove rotte persistenti con la metrica giusta. Chiede l'elevazione (UAC / password admin) solo per le scritture.
+
+## Tab
+- **Chi vince?**: dato un IP mostra la rotta vincente, se è locale o ZeroTier, e avvisa in caso di pareggio. Sotto c'è l'elenco *Subnet da far vincere in locale* con i pulsanti **Correggi** e **Correggi tutte**: una sola richiesta admin per tutte le rotte.
+- **Rotte**: la tabella completa, con filtro, colonna Persistente, esito tra rotte con lo stesso prefisso (vince / perde / pari) ed eliminazione con conferma.
+- **Interfacce**: indice, metrica, stato e IPv4. Su Windows la metrica si può modificare.
+- **Aggiungi rotta**: un form che mostra in anteprima il comando esatto che verrà eseguito. Opzione *split /24 → due /25*.
+
+## Note per piattaforma
+- **Windows**: la metrica effettiva è metrica interfaccia + metrica rotta. Una rotta persistente viene creata con `New-NetRoute` senza `-PolicyStore`, così finisce sia in ActiveStore sia in PersistentStore: è attiva subito e resta dopo il riavvio. Con solo `-PolicyStore PersistentStore` diventerebbe attiva solo dopo il riavvio. L'esito reale dei comandi elevati si legge in *Registro operazioni*.
+- **macOS**: non ci sono metriche, conta il prefisso. Una /24 uguale a quella di ZeroTier viene rifiutata (`File exists`), quindi va usato lo split /25. La persistenza passa da un LaunchDaemon (`/Library/LaunchDaemons/com.netroute.manager.routes.plist`), che al boot aspetta che il gateway sia raggiungibile.
+
+## Build
+```powershell
+cargo build --release          # target\release\netroute-manager.exe
+cargo test                     # logica "chi vince", parsing
+cargo test -- --ignored --nocapture   # lettura reale di rotte e interfacce (Windows)
+```
+```bash
+cargo install cargo-bundle
+cargo bundle --release         # target/release/bundle/osx/NetRoute Manager.app
+```
+
+## Extra
+`extras/zt-gateway.ps1` trasforma un PC Windows in gateway ZeroTier → LAN: inoltro IP, NAT WinNAT (oppure RRAS su Server) e persistenza tramite un'attività pianificata all'avvio. Opzioni `-Status` e `-Remove`.
+
+Autore: Antonino Miccio
