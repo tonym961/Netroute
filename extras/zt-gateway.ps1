@@ -101,7 +101,7 @@ function Get-Prefix($ifIndex) {
     $bytes = ([Net.IPAddress]$ip.IPAddress).GetAddressBytes()
     [Array]::Reverse($bytes)
     $v = [BitConverter]::ToUInt32($bytes, 0)
-    $mask = if ($ip.PrefixLength -eq 0) { 0 } else { [uint32]([uint64]0xFFFFFFFF -shl (32 - $ip.PrefixLength) -band 0xFFFFFFFF) }
+    $mask = [uint32]([math]::Pow(2, 32) - [math]::Pow(2, 32 - $ip.PrefixLength))
     $n = [BitConverter]::GetBytes([uint32]($v -band $mask)); [Array]::Reverse($n)
     [pscustomobject]@{ IP = $ip.IPAddress; Prefix = "$(([Net.IPAddress]$n).ToString())/$($ip.PrefixLength)" }
 }
