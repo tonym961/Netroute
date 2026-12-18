@@ -145,10 +145,19 @@ if ($Remove) {
     Say "`n== Rimozione gateway ZeroTier ==" Cyan
     Get-NetNat -Name $NatName -ErrorAction SilentlyContinue | Remove-NetNat -Confirm:$false
     Ok 'WinNAT rimosso (se presente)'
-    $all = Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.Forwarding -eq 'Enabled' }
-    Set-Forwarding $all 'Disabled'
-    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name IPEnableRouter -Value 0
-    Ok 'IPEnableRouter = 0'
+    # Annulla solo quello che lo script ha cambiato (Hyper-V, ICS, altre VPN restano intatti).
+    $cfg = if (Test-Path $ConfigFile) { Get-Content $ConfigFile -Raw | ConvertFrom-Json } else { $null }
+    if ($cfg -and $cfg.PSObject.Properties['Ifaces']) {
+        $mine = @($cfg.Ifaces | ForEach-Object { Get-NetIPInterface -AddressFamily IPv4 -InterfaceAlias $_ -ErrorAction SilentlyContinue })
+        $prevRouter = [int]$cfg.PrevRouter
+    } else {
+        Warn 'Configurazione originale non trovata: disattivo l''inoltro solo su scheda LAN e schede ZeroTier.'
+        $mine = @(Get-PhysicalIf) + (Get-ZtIfs)
+        $prevRouter = 0
+    }
+    Set-Forwarding ($mine | Where-Object { $_.Forwarding -eq 'Enabled' }) 'Disabled'
+    Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name IPEnableRouter -Value $prevRouter
+    Ok "IPEnableRouter = $prevRouter (valore precedente)"
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Ok "Attivita' all'avvio rimossa"
     Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -196,6 +205,12 @@ Ok "Scheda LAN:      $($phy.InterfaceAlias)  ($($lanp.IP), rete $($lanp.Prefix))
 Ok "Scheda ZeroTier: $($zt.InterfaceAlias)  ($($ztp.IP), rete $($ztp.Prefix))"
 
 # 2. Inoltro IP (= net.ipv4.ip_forward=1)
+# Ricorda lo stato precedente, cosi' -Remove annulla solo le modifiche dello script.
+$oldCfg = if (Test-Path $ConfigFile) { Get-Content $ConfigFile -Raw | ConvertFrom-Json } else { $null }
+$changed = @(@($phy) + $zts | Where-Object { $_.Forwarding -ne 'Enabled' } | ForEach-Object { $_.InterfaceAlias })
+if ($oldCfg -and $oldCfg.PSObject.Properties['Ifaces']) { $changed = @(@($oldCfg.Ifaces) + $changed | Select-Object -Unique) }
+$prevRouter = if ($oldCfg -and $oldCfg.PSObject.Properties['PrevRouter']) { [int]$oldCfg.PrevRouter }
+              else { [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters').IPEnableRouter }
 Set-Forwarding (@($phy) + $zts) 'Enabled'
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -Name IPEnableRouter -Value 1
 Ok 'IPEnableRouter = 1 (persistente)'
@@ -235,7 +250,8 @@ if (-not $NoNat) {
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 if ($PSCommandPath) { Copy-Item $PSCommandPath (Join-Path $InstallDir 'zt-gateway.ps1') -Force }
 else { Warn "Script lanciato senza file: l'attivita' all'avvio non puo' essere creata (scarica il .ps1 e rilancialo)." }
-[pscustomobject]@{ Nat = ($natMode -eq 'WinNAT'); ZtPrefix = $ztp.Prefix } | ConvertTo-Json | Set-Content $ConfigFile -Encoding UTF8
+[pscustomobject]@{ Nat = ($natMode -eq 'WinNAT'); ZtPrefix = $ztp.Prefix; Ifaces = $changed; PrevRouter = $prevRouter } |
+    ConvertTo-Json | Set-Content $ConfigFile -Encoding UTF8
 if (Test-Path (Join-Path $InstallDir 'zt-gateway.ps1')) {
     $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$InstallDir\zt-gateway.ps1`" -Apply"
     $trg = New-ScheduledTaskTrigger -AtStartup
