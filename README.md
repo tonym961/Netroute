@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon-256.png" width="128" alt="NetRoute Manager"></p>
+
 # NetRoute Manager
 
 Utility GUI (Rust + egui) per Windows e macOS: mostra rotte e metriche, dice **quale rotta vince** verso un IP (locale o ZeroTier) e aggiunge/rimuove rotte persistenti con la metrica giusta. Chiede l'elevazione (UAC / password admin) solo per le scritture.

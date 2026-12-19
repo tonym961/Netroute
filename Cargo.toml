@@ -11,6 +11,9 @@ eframe = "0.29"
 [target.'cfg(windows)'.dependencies]
 serde_json = "1"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 opt-level = 2
 strip = true
@@ -21,3 +24,4 @@ name = "NetRoute Manager"
 identifier = "com.netroute.manager"
 short_description = "Gestione rotte e metriche di rete"
 category = "public.app-category.utilities"
+icon = ["assets/icon-32.png", "assets/icon-128.png", "assets/icon-256.png", "assets/icon-512.png", "assets/icon-1024.png"]

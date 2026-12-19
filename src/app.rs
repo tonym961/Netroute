@@ -88,6 +88,7 @@ pub struct NetApp {
 
 impl NetApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
         let (tx, rx) = channel();
         let mut app = Self {
             tab: if std::env::args().any(|a| a == "--gateway") { Tab::Gateway } else { Tab::Winner },
@@ -1064,4 +1065,61 @@ impl eframe::App for NetApp {
             self.start(ctx, j);
         }
     }
+}
+
+/// Carattere di sistema più leggibile del default di egui (Segoe UI / Helvetica),
+/// mantenendo i font di egui come riserva per simboli ed emoji.
+fn setup_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontFamily, FontId, TextStyle};
+    let candidates: &[(&str, &str)] = if cfg!(windows) {
+        &[("ui", r"C:\Windows\Fonts\segoeui.ttf"), ("ui-bold", r"C:\Windows\Fonts\segoeuisb.ttf"), ("sym", r"C:\Windows\Fonts\seguisym.ttf"), ("mono", r"C:\Windows\Fonts\consola.ttf")]
+    } else {
+        &[
+            ("ui", "/System/Library/Fonts/Supplemental/Arial.ttf"),
+            ("ui", "/Library/Fonts/Arial.ttf"),
+            ("mono", "/System/Library/Fonts/Supplemental/Courier New.ttf"),
+        ]
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded = Vec::new();
+    for (key, path) in candidates {
+        if loaded.contains(key) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert((*key).to_string(), FontData::from_owned(bytes));
+            loaded.push(*key);
+        }
+    }
+    if loaded.contains(&"ui") {
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "ui".into());
+    }
+    if loaded.contains(&"sym") {
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(1, "sym".into());
+    }
+    if loaded.contains(&"mono") {
+        fonts.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "mono".into());
+    }
+    if loaded.contains(&"ui-bold") {
+        let mut fam = vec!["ui-bold".to_string()];
+        fam.extend(fonts.families[&FontFamily::Proportional].iter().skip(1).cloned());
+        fonts.families.insert(FontFamily::Name("bold".into()), fam);
+    }
+    ctx.set_fonts(fonts);
+
+    let has_bold = loaded.contains(&"ui-bold");
+    ctx.style_mut(|s| {
+        s.text_styles = [
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Body, FontId::proportional(14.5)),
+            (TextStyle::Button, FontId::proportional(14.5)),
+            (TextStyle::Monospace, FontId::monospace(13.5)),
+            (
+                TextStyle::Heading,
+                if has_bold { FontId::new(19.0, FontFamily::Name("bold".into())) } else { FontId::proportional(19.0) },
+            ),
+        ]
+        .into();
+        s.spacing.item_spacing.y = 5.0;
+    });
 }

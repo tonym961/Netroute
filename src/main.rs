@@ -11,7 +11,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1060.0, 720.0])
             .with_min_inner_size([820.0, 520.0])
-            .with_title("NetRoute Manager — rotte & metriche (ZeroTier-aware)"),
+            .with_title("NetRoute Manager — rotte & metriche (ZeroTier-aware)")
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
+                    .unwrap_or_default(),
+            ),
         ..Default::default()
     };
     eframe::run_native(
