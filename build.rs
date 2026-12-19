@@ -1,5 +1,9 @@
 fn main() {
-    // Icona e metadati dell'exe Windows.
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    // Icona e metadati solo per l'exe Windows (decide il target, non l'host).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();
@@ -10,5 +14,4 @@ fn main() {
             .set("LegalCopyright", "Antonino Miccio");
         res.compile().expect("compilazione risorse Windows");
     }
-    println!("cargo:rerun-if-changed=assets/icon.ico");
 }
