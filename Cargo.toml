@@ -1,6 +1,6 @@
 [package]
 name = "netroute-manager"
-version = "0.1.0"
+version = "0.0.3"
 edition = "2021"
 authors = ["Antonino Miccio"]
 description = "Utility GUI (egui) per gestire rotte e metriche di rete, ZeroTier-aware — Windows e macOS"

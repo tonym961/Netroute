@@ -7,6 +7,7 @@ Utility GUI (Rust + egui) per Windows e macOS: mostra rotte e metriche, dice **q
 - **Rotte**: la tabella completa, con filtro, colonna Persistente, esito tra rotte con lo stesso prefisso (vince / perde / pari) ed eliminazione con conferma.
 - **Interfacce**: indice, metrica, stato e IPv4. Su Windows la metrica si può modificare.
 - **Aggiungi rotta**: un form che mostra in anteprima il comando esatto che verrà eseguito. Opzione *split /24 → due /25*.
+- **Gateway ZeroTier** (Windows): fa da router fra le reti ZeroTier e la LAN del PC, come `ip_forward` + `MASQUERADE` su Linux. Mostra lo stato: inoltro per scheda, IPEnableRouter, NAT, attività all'avvio e reti servite. Le reti si scelgono con caselle di spunta, tutte selezionate di default. C'è anche un campo per unirsi a una nuova rete, la scelta della scheda LAN e l'opzione *Senza NAT*. L'app elenca le Managed Route da aggiungere in ZeroTier Central o ztncui. **Configura** e **Rimuovi** eseguono, elevato, lo stesso `extras/zt-gateway.ps1` incluso nell'exe, e mostrano il suo output completo. L'opzione di avvio `--gateway` apre direttamente questa tab.
 
 ## Note per piattaforma
 - **Windows**: la metrica effettiva è metrica interfaccia + metrica rotta. Una rotta persistente viene creata con `New-NetRoute` senza `-PolicyStore`, così finisce sia in ActiveStore sia in PersistentStore: è attiva subito e resta dopo il riavvio. Con solo `-PolicyStore PersistentStore` diventerebbe attiva solo dopo il riavvio. L'esito reale dei comandi elevati si legge in *Registro operazioni*.

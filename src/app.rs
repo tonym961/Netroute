@@ -1,13 +1,13 @@
 //! GUI egui. Le operazioni di rete girano su un thread worker (la GUI non si blocca
 //! durante i prompt UAC / password); l'esito torna via canale.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, Color32, RichText};
 
 use crate::model::{self, IfaceInfo, RouteInfo};
-use crate::net::{self, AddRouteRequest};
+use crate::net::{self, AddRouteRequest, GatewayRequest, GatewayStatus, Snapshot};
 
 const ZT_COLOR: Color32 = Color32::from_rgb(230, 150, 40);
 const LOCAL_COLOR: Color32 = Color32::from_rgb(80, 180, 90);
@@ -23,6 +23,7 @@ enum Tab {
     Ifaces,
     Add,
     Winner,
+    Gateway,
 }
 
 enum Job {
@@ -30,10 +31,12 @@ enum Job {
     Add(Vec<AddRouteRequest>),
     Delete(RouteInfo),
     SetMetric(IfaceInfo, u32),
+    GatewayApply(GatewayRequest),
+    GatewayRemove,
 }
 
 enum Done {
-    Snapshot(Result<(Vec<IfaceInfo>, Vec<RouteInfo>), String>),
+    Snapshot(Result<Snapshot, String>),
     Action(String, Result<String, String>),
 }
 
@@ -71,13 +74,23 @@ pub struct NetApp {
     targets: String,
     targets_gw: String,
     fix_split: bool,
+
+    // Gateway ZeroTier
+    gw_status: Option<GatewayStatus>,
+    gw_sel: HashSet<String>,
+    gw_sel_init: bool,
+    gw_join: String,
+    gw_phy: String,
+    gw_nonat: bool,
+    gw_confirm_remove: bool,
+    gw_output: Option<(bool, String)>,
 }
 
 impl NetApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let (tx, rx) = channel();
         let mut app = Self {
-            tab: Tab::Winner,
+            tab: if std::env::args().any(|a| a == "--gateway") { Tab::Gateway } else { Tab::Winner },
             ifaces: Vec::new(),
             routes: Vec::new(),
             busy: false,
@@ -102,6 +115,14 @@ impl NetApp {
             targets: DEFAULT_TARGETS.into(),
             targets_gw: DEFAULT_GW.into(),
             fix_split: !net::METRICS_SUPPORTED,
+            gw_status: None,
+            gw_sel: HashSet::new(),
+            gw_sel_init: false,
+            gw_join: String::new(),
+            gw_phy: String::new(),
+            gw_nonat: false,
+            gw_confirm_remove: false,
+            gw_output: None,
         };
         app.start(&cc.egui_ctx, Job::Refresh);
         app
@@ -138,6 +159,11 @@ impl NetApp {
                     format!("Metrica {} → {m}", i.name),
                     net::set_interface_metric(&i, m),
                 ),
+                Job::GatewayApply(r) => Done::Action(
+                    format!("Gateway ZeroTier: configurazione ({})", r.network_ids.join(", ")),
+                    net::gateway_apply(&r),
+                ),
+                Job::GatewayRemove => Done::Action("Gateway ZeroTier: rimozione".into(), net::gateway_remove()),
             };
             let _ = tx.send(done);
             ctx.request_repaint();
@@ -149,9 +175,11 @@ impl NetApp {
         while let Ok(d) = self.rx.try_recv() {
             self.busy = false;
             match d {
-                Done::Snapshot(Ok((i, r))) => {
-                    self.ifaces = i;
-                    self.routes = r;
+                Done::Snapshot(Ok(s)) => {
+                    self.ifaces = s.ifaces;
+                    self.routes = s.routes;
+                    self.gw_status = s.gateway;
+                    self.init_gw_selection();
                     self.metric_edits.clear();
                     if !self.keep_status {
                         self.status = format!(
@@ -170,6 +198,12 @@ impl NetApp {
                     self.keep_status = false;
                 }
                 Done::Action(label, res) => {
+                    if label.starts_with("Gateway") {
+                        self.gw_output = Some(match &res {
+                            Ok(m) => (true, m.clone()),
+                            Err(e) => (false, e.clone()),
+                        });
+                    }
                     match res {
                         Ok(m) => {
                             self.status = format!("✔ {label}");
@@ -669,6 +703,263 @@ impl NetApp {
         ui.label(RichText::new("Ricorda: il firewall locale deve instradare e permettere il traffico inter-subnet, e il ritorno deve seguire la stessa via (no routing asimmetrico). Verifica con: tracert -d -h 3 <ip>").weak());
     }
 
+    // ------------------------------------------------------------ tab Gateway ZeroTier
+
+    /// Alla prima lettura seleziona le reti già servite, altrimenti tutte quelle presenti.
+    fn init_gw_selection(&mut self) {
+        if self.gw_sel_init {
+            return;
+        }
+        let ids: Vec<String> = self.ifaces.iter().filter_map(|i| i.zt_network_id()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let served: Vec<String> = self
+            .gw_status
+            .as_ref()
+            .map(|s| s.served.iter().filter_map(|a| IfaceInfo { name: a.clone(), ..Default::default() }.zt_network_id()).collect())
+            .unwrap_or_default();
+        self.gw_sel = if served.is_empty() { ids.into_iter().collect() } else { served.into_iter().collect() };
+        self.gw_sel_init = true;
+    }
+
+    /// Scheda LAN automatica: quella della rotta di default (non ZeroTier) con metrica più bassa.
+    fn auto_lan_iface(&self) -> Option<&IfaceInfo> {
+        let r = self
+            .routes
+            .iter()
+            .filter(|r| r.active && r.prefix == 0 && !r.is_zerotier())
+            .min_by_key(|r| r.effective_metric().unwrap_or(u32::MAX))?;
+        self.ifaces.iter().find(|i| i.index == r.if_index && r.if_index.is_some())
+    }
+
+    fn gw_request(&self) -> GatewayRequest {
+        let mut ids: Vec<String> = self
+            .ifaces
+            .iter()
+            .filter_map(|i| i.zt_network_id())
+            .filter(|id| self.gw_sel.contains(id))
+            .collect();
+        for j in self.gw_join.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+            let j = j.to_ascii_lowercase();
+            if !ids.contains(&j) {
+                ids.push(j);
+            }
+        }
+        GatewayRequest {
+            network_ids: ids,
+            physical: (!self.gw_phy.is_empty()).then(|| self.gw_phy.clone()),
+            no_nat: self.gw_nonat,
+        }
+    }
+
+    fn ui_gateway(&mut self, ui: &mut egui::Ui, job: &mut Option<Job>) {
+        if !net::GATEWAY_SUPPORTED {
+            ui.label(RichText::new("Il gateway ZeroTier → LAN per ora è disponibile solo su Windows.").color(WARN_COLOR));
+            return;
+        }
+        ui.label(
+            RichText::new("Questo PC fa da router: i membri delle reti ZeroTier scelte raggiungono la LAN del PC (come ip_forward + MASQUERADE su Linux).")
+                .weak(),
+        );
+        ui.separator();
+
+        // --- stato
+        ui.heading("Stato attuale");
+        let st = self.gw_status.clone().unwrap_or_default();
+        let yes_no = |b: bool| if b { RichText::new("sì").color(LOCAL_COLOR) } else { RichText::new("no").weak() };
+        let auto_lan = self.auto_lan_iface().cloned();
+        let lan_name = if self.gw_phy.is_empty() { auto_lan.as_ref().map(|i| i.name.clone()).unwrap_or_default() } else { self.gw_phy.clone() };
+        egui::Grid::new("gwstatus").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+            ui.label("Gateway configurato:");
+            ui.label(yes_no(st.installed));
+            ui.end_row();
+            ui.label("IPEnableRouter (registro):");
+            ui.label(yes_no(st.ip_router));
+            ui.end_row();
+            ui.label("Attività all'avvio:");
+            ui.label(yes_no(st.task));
+            ui.end_row();
+            ui.label("NAT:");
+            if st.nats.is_empty() {
+                ui.label(RichText::new("nessuno").weak());
+            } else {
+                ui.monospace(st.nats.iter().map(|(n, p)| format!("{n}  {p}")).collect::<Vec<_>>().join("\n"));
+            }
+            ui.end_row();
+            ui.label("Reti servite:");
+            ui.label(if st.served.is_empty() { "—".to_string() } else { st.served.join(", ") });
+            ui.end_row();
+            for (k, i) in self.ifaces.iter().filter(|i| i.is_zerotier() || i.name == lan_name).enumerate() {
+                ui.label(if k == 0 { "Inoltro IP per scheda:" } else { "" });
+                let f = match i.forwarding {
+                    Some(true) => RichText::new("attivo").color(LOCAL_COLOR),
+                    Some(false) => RichText::new("spento").weak(),
+                    None => RichText::new("?").weak(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(&i.name);
+                    ui.label(f);
+                });
+                ui.end_row();
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+
+        // --- configurazione
+        ui.heading("Configura");
+        let zt: Vec<IfaceInfo> = self.ifaces.iter().filter(|i| i.zt_network_id().is_some()).cloned().collect();
+        if zt.is_empty() {
+            ui.label(RichText::new("Nessuna rete ZeroTier su questo PC: indica un ID qui sotto per unirti (o installa ZeroTier: lo script lo installa con winget).").color(WARN_COLOR));
+        } else {
+            ui.label("Reti ZeroTier per cui fare da gateway:");
+            for i in &zt {
+                let id = i.zt_network_id().unwrap_or_default();
+                let sub = i.first_subnet().map(|(ip, s)| format!("{ip}  (rete {s})")).unwrap_or_else(|| "senza IP".into());
+                let mut on = self.gw_sel.contains(&id);
+                let txt = format!("{id}   {sub}{}", if i.up { "" } else { "   — non connessa" });
+                if ui.checkbox(&mut on, RichText::new(txt).monospace()).changed() {
+                    if on {
+                        self.gw_sel.insert(id);
+                    } else {
+                        self.gw_sel.remove(&id);
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("Tutte").clicked() {
+                    self.gw_sel = zt.iter().filter_map(|i| i.zt_network_id()).collect();
+                }
+                if ui.small_button("Nessuna").clicked() {
+                    self.gw_sel.clear();
+                }
+            });
+        }
+        let labels: Vec<String> = self
+            .ifaces
+            .iter()
+            .filter(|i| !i.is_zerotier() && !i.ipv4.is_empty() && !i.name.starts_with("Loopback"))
+            .map(|i| i.name.clone())
+            .collect();
+        egui::Grid::new("gwform").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Unisciti anche a:");
+            ui.add(egui::TextEdit::singleline(&mut self.gw_join).hint_text("ID rete (16 caratteri), facoltativo").desired_width(260.0));
+            ui.end_row();
+            ui.label("Scheda LAN:");
+            let auto_txt = format!("(automatica: {})", auto_lan.as_ref().map(|i| i.name.as_str()).unwrap_or("?"));
+            let sel = if self.gw_phy.is_empty() { auto_txt.clone() } else { self.gw_phy.clone() };
+            egui::ComboBox::from_id_salt("gwphy").width(320.0).selected_text(sel).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.gw_phy, String::new(), auto_txt);
+                for l in &labels {
+                    ui.selectable_value(&mut self.gw_phy, l.clone(), l);
+                }
+            });
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut self.gw_nonat, "Senza NAT (serve una rotta di ritorno sul router/firewall LAN)");
+            ui.end_row();
+        });
+
+        let req = self.gw_request();
+        let valid = req.validate();
+        ui.add_space(4.0);
+        match &valid {
+            Ok(()) => {
+                ui.label(RichText::new("Verrà eseguito (elevato):").strong());
+                let p = net::preview_gateway_command(&req);
+                ui.add(egui::TextEdit::singleline(&mut p.as_str()).code_editor().desired_width(f32::INFINITY));
+                let lan = self.ifaces.iter().find(|i| i.name == lan_name).and_then(|i| i.first_subnet());
+                if let Some((_, lan_sub)) = lan {
+                    ui.label(RichText::new("Poi aggiungi in ZeroTier Central / ztncui, in ogni rete, la Managed Route:").strong());
+                    for id in &req.network_ids {
+                        let ip = zt
+                            .iter()
+                            .find(|i| i.zt_network_id().as_deref() == Some(id.as_str()))
+                            .and_then(|i| i.first_subnet())
+                            .map(|(ip, _)| ip)
+                            .unwrap_or_else(|| "<IP assegnato dopo il join>".into());
+                        ui.monospace(format!("   rete {id}:   {lan_sub}   via   {ip}"));
+                    }
+                }
+            }
+            Err(e) => {
+                ui.label(RichText::new(format!("✖ {e}")).color(ERR_COLOR));
+            }
+        }
+        if req.network_ids.len() > 1 && !self.gw_nonat {
+            ui.label(RichText::new("ℹ Il NAT viene creato uno per rete: alcune versioni di Windows 10/11 ne accettano uno solo. In quel caso, per le reti in più, l'esito lo segnala e propone la rotta di ritorno sul firewall (Windows Server usa RRAS).").color(Color32::GRAY));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(valid.is_ok() && !self.busy, egui::Button::new(RichText::new("🌐 Configura gateway (admin)").strong()))
+                .clicked()
+            {
+                *job = Some(Job::GatewayApply(req.clone()));
+            }
+            if ui
+                .add_enabled(!self.busy && (st.installed || st.ip_router || !st.nats.is_empty()), egui::Button::new(RichText::new("Rimuovi gateway (admin)").color(ERR_COLOR)))
+                .clicked()
+            {
+                self.gw_confirm_remove = true;
+            }
+        });
+
+        if let Some((ok, out)) = &self.gw_output {
+            ui.add_space(8.0);
+            ui.label(RichText::new(if *ok { "Esito ultima operazione:" } else { "Esito ultima operazione (con errori):" }).strong());
+            egui::ScrollArea::vertical().id_salt("gwout").max_height(260.0).show(ui, |ui| {
+                for l in out.lines() {
+                    let t = RichText::new(l).monospace();
+                    let t = if l.contains("[X]") {
+                        t.color(ERR_COLOR)
+                    } else if l.contains("[!]") {
+                        t.color(WARN_COLOR)
+                    } else if l.contains("[OK]") {
+                        t.color(LOCAL_COLOR)
+                    } else {
+                        t
+                    };
+                    ui.label(t);
+                }
+            });
+        }
+    }
+
+    fn ui_confirm_gw_remove(&mut self, ctx: &egui::Context, job: &mut Option<Job>) {
+        if !self.gw_confirm_remove {
+            return;
+        }
+        let mut decided: Option<bool> = None;
+        egui::Window::new("Rimuovere il gateway ZeroTier?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Verranno annullate solo le modifiche fatte dallo script: NAT ZTGateway*, inoltro sulle schede che aveva acceso, IPEnableRouter al valore precedente, attività all'avvio.");
+                ui.label(RichText::new("I membri ZeroTier non raggiungeranno più la LAN tramite questo PC.").color(WARN_COLOR));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Rimuovi (admin)").color(ERR_COLOR)).clicked() {
+                        decided = Some(true);
+                    }
+                    if ui.button("Annulla").clicked() {
+                        decided = Some(false);
+                    }
+                });
+            });
+        match decided {
+            Some(true) => {
+                *job = Some(Job::GatewayRemove);
+                self.gw_confirm_remove = false;
+            }
+            Some(false) => self.gw_confirm_remove = false,
+            None => {}
+        }
+    }
+
     // ------------------------------------------------------------ conferma eliminazione
 
     fn ui_confirm_delete(&mut self, ctx: &egui::Context, job: &mut Option<Job>) {
@@ -716,6 +1007,7 @@ impl eframe::App for NetApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("NetRoute Manager");
+                ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
                 ui.label(RichText::new(format!("· {}", net::PLATFORM)).weak());
                 ui.separator();
                 if ui.add_enabled(!self.busy, egui::Button::new("🔄 Aggiorna")).clicked() {
@@ -729,6 +1021,7 @@ impl eframe::App for NetApp {
                 ui.selectable_value(&mut self.tab, Tab::Routes, "🗺 Rotte");
                 ui.selectable_value(&mut self.tab, Tab::Ifaces, "🔌 Interfacce");
                 ui.selectable_value(&mut self.tab, Tab::Add, "➕ Aggiungi rotta");
+                ui.selectable_value(&mut self.tab, Tab::Gateway, "🌐 Gateway ZeroTier");
             });
             ui.add_space(4.0);
         });
@@ -760,9 +1053,13 @@ impl eframe::App for NetApp {
             Tab::Winner => {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.ui_winner(ui, &mut job));
             }
+            Tab::Gateway => {
+                egui::ScrollArea::vertical().id_salt("gwtab").auto_shrink([false, false]).show(ui, |ui| self.ui_gateway(ui, &mut job));
+            }
         });
 
         self.ui_confirm_delete(ctx, &mut job);
+        self.ui_confirm_gw_remove(ctx, &mut job);
         if let Some(j) = job {
             self.start(ctx, j);
         }

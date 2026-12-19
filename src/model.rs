@@ -11,11 +11,27 @@ pub struct IfaceInfo {
     pub up: bool,
     /// Indirizzi in forma "a.b.c.d/p".
     pub ipv4: Vec<String>,
+    /// Inoltro IP abilitato sulla scheda (Windows); None se non noto.
+    pub forwarding: Option<bool>,
 }
 
 impl IfaceInfo {
     pub fn is_zerotier(&self) -> bool {
         is_zerotier_name(&self.name)
+    }
+
+    /// ID rete ZeroTier dal nome scheda Windows "ZeroTier One [<16 hex>]".
+    pub fn zt_network_id(&self) -> Option<String> {
+        let s = self.name.rfind('[')?;
+        let e = self.name[s..].find(']')? + s;
+        let id = &self.name[s + 1..e];
+        (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
+    }
+
+    /// Prima subnet IPv4 della scheda: (ip, "rete/prefisso").
+    pub fn first_subnet(&self) -> Option<(String, String)> {
+        let (a, p) = parse_cidr(self.ipv4.first()?)?;
+        Some((format_ipv4(a), format!("{}/{}", format_ipv4(a & mask_from_prefix(p)), p)))
     }
 
     /// Vero se `ip` cade in una delle subnet configurate sull'interfaccia.

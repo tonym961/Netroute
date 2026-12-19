@@ -4,11 +4,12 @@
 
 use std::process::Command;
 
-use super::AddRouteRequest;
+use super::{AddRouteRequest, GatewayRequest, Snapshot};
 use crate::model::{format_ipv4, parse_ipv4, IfaceInfo, RouteInfo};
 
 pub const PLATFORM: &str = "macOS";
 pub const METRICS_SUPPORTED: bool = false;
+pub const GATEWAY_SUPPORTED: bool = false;
 pub const PLATFORM_NOTES: &[&str] = &[
     "macOS NON usa metriche per scegliere la rotta: conta il prefisso più lungo (e l'ordine dei servizi di rete per la default). Per battere ZeroTier usa rotte più specifiche (split /24 → due /25).",
     "Una rotta con lo stesso prefisso di una già presente (es. la /24 di ZeroTier) viene rifiutata con 'File exists': usa lo split.",
@@ -133,6 +134,7 @@ fn parse_ifconfig(text: &str) -> Vec<IfaceInfo> {
                 metric: None,
                 up: flags.split(',').any(|f| f == "UP"),
                 ipv4: Vec::new(),
+                forwarding: None,
             });
             has_status.push(false);
             continue;
@@ -222,7 +224,7 @@ fn plist_install_cmd(entries: &[(String, String)]) -> Result<String, String> {
     ))
 }
 
-pub fn snapshot() -> Result<(Vec<IfaceInfo>, Vec<RouteInfo>), String> {
+pub fn snapshot() -> Result<Snapshot, String> {
     let ifaces = parse_ifconfig(&run("/sbin/ifconfig", &["-a"])?);
     let mut routes = parse_netstat(&run("/usr/sbin/netstat", &["-rn", "-f", "inet"])?);
     let saved = persisted();
@@ -248,7 +250,7 @@ pub fn snapshot() -> Result<(Vec<IfaceInfo>, Vec<RouteInfo>), String> {
         }
     }
     routes.sort_by(|a, b| (parse_ipv4(&a.dest), a.prefix).cmp(&(parse_ipv4(&b.dest), b.prefix)));
-    Ok((ifaces, routes))
+    Ok(Snapshot { ifaces, routes, gateway: None })
 }
 
 // ---------------------------------------------------------------- scritture
@@ -357,4 +359,16 @@ mod tests {
         assert!(x.contains("&gt;/dev/null 2&gt;&amp;1"));
         assert!(x.contains("/sbin/route -n add -net 10.10.1.0/25 10.0.0.1;"));
     }
+}
+
+// ---------------------------------------------------------------- gateway ZeroTier (solo Windows per ora)
+
+pub fn preview_gateway_command(_req: &GatewayRequest) -> String {
+    "# Gateway ZeroTier disponibile per ora solo su Windows".into()
+}
+pub fn gateway_apply(_req: &GatewayRequest) -> Result<String, String> {
+    Err("Gateway ZeroTier disponibile per ora solo su Windows".into())
+}
+pub fn gateway_remove() -> Result<String, String> {
+    Err("Gateway ZeroTier disponibile per ora solo su Windows".into())
 }

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 
-use super::AddRouteRequest;
+use super::{AddRouteRequest, GatewayRequest, GatewayStatus, Snapshot};
 use crate::model::{parse_ipv4, IfaceInfo, RouteInfo};
 
 pub const PLATFORM: &str = "Windows";
@@ -90,45 +90,57 @@ fn q(s: &str) -> String {
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// Esegue i comandi in una PowerShell elevata (un solo prompt UAC) e restituisce
-/// l'esito reale di ciascun comando letto da un file di log temporaneo.
-fn run_elevated(cmds: &[String]) -> Result<String, String> {
-    if cmds.is_empty() {
-        return Err("Nessun comando da eseguire".into());
-    }
+fn temp_base() -> std::path::PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let base = format!("netroute-{}-{}", std::process::id(), n);
-    let dir = std::env::temp_dir();
-    let ps1 = dir.join(format!("{base}.ps1"));
-    let log = dir.join(format!("{base}.log"));
-    let log_s = log.to_string_lossy().to_string();
+    std::env::temp_dir().join(format!("netroute-{}-{}", std::process::id(), n))
+}
+
+/// Legge un log scritto da PowerShell (UTF-8 con/senza BOM oppure UTF-16LE di `*>`).
+fn read_log(path: &std::path::Path) -> Option<String> {
+    let b = std::fs::read(path).ok()?;
+    let text = if b.starts_with(&[0xFF, 0xFE]) {
+        let u: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u)
+    } else {
+        String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string()
+    };
+    Some(text.replace('\r', "").trim().to_string())
+}
+
+/// Esegue `body` in una PowerShell elevata (un prompt UAC) e attende la fine.
+fn launch_elevated(body: &str) -> Result<(), String> {
+    let ps1 = temp_base().with_extension("ps1");
     let ps1_s = ps1.to_string_lossy().to_string();
-
-    let mut s = String::from("\u{feff}$ErrorActionPreference='Stop'\r\n$out = New-Object System.Collections.Generic.List[string]\r\n");
-    for c in cmds {
-        s += &format!(
-            "try {{ {c} | Out-Null; $out.Add('OK   ' + {lbl}) }} catch {{ $out.Add('ERR  ' + {lbl} + '  →  ' + $_.Exception.Message) }}\r\n",
-            lbl = q(c)
-        );
-    }
-    s += &format!("$out | Set-Content -LiteralPath {} -Encoding UTF8\r\n", q(&log_s));
-    std::fs::write(&ps1, s.as_bytes()).map_err(|e| format!("Impossibile scrivere lo script temporaneo: {e}"))?;
-    let _ = std::fs::remove_file(&log);
-
+    std::fs::write(&ps1, format!("\u{feff}{body}").as_bytes())
+        .map_err(|e| format!("Impossibile scrivere lo script temporaneo: {e}"))?;
     let launcher = format!(
         "$ErrorActionPreference='Stop'; try {{ $p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',{}); exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 2 }}",
         q(&format!("\"{ps1_s}\""))
     );
     let res = ps(&launcher);
     let _ = std::fs::remove_file(&ps1);
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&log);
-        return Err(format!("Elevazione annullata o non riuscita: {e}"));
+    res.map(|_| ()).map_err(|e| format!("Elevazione annullata o non riuscita: {e}"))
+}
+
+/// Esegue i comandi in una PowerShell elevata (un solo prompt UAC) e restituisce
+/// l'esito reale di ciascun comando letto da un file di log temporaneo.
+fn run_elevated(cmds: &[String]) -> Result<String, String> {
+    if cmds.is_empty() {
+        return Err("Nessun comando da eseguire".into());
     }
-    let text = std::fs::read_to_string(&log)
-        .map_err(|_| "Nessun esito: lo script elevato non ha scritto il log".to_string())?;
+    let log = temp_base().with_extension("log");
+    let mut s = String::from("$ErrorActionPreference='Stop'\r\n$out = New-Object System.Collections.Generic.List[string]\r\n");
+    for c in cmds {
+        s += &format!(
+            "try {{ {c} | Out-Null; $out.Add('OK   ' + {lbl}) }} catch {{ $out.Add('ERR  ' + {lbl} + '  →  ' + $_.Exception.Message) }}\r\n",
+            lbl = q(c)
+        );
+    }
+    s += &format!("$out | Set-Content -LiteralPath {} -Encoding UTF8\r\n", q(&log.to_string_lossy()));
     let _ = std::fs::remove_file(&log);
-    let text = text.trim_start_matches('\u{feff}').trim().to_string();
+    launch_elevated(&s)?;
+    let text = read_log(&log).ok_or("Nessun esito: lo script elevato non ha scritto il log")?;
+    let _ = std::fs::remove_file(&log);
     if text.lines().any(|l| l.starts_with("ERR")) {
         Err(text)
     } else {
@@ -164,13 +176,34 @@ function Get-NrmRoutes($store) {
     [pscustomobject]@{ D=[string]$_.DestinationPrefix; N=[string]$_.NextHop; M=[int]$_.RouteMetric; I=[int]$_.InterfaceIndex; A=[string]$_.InterfaceAlias } })
 }
 $ifs = @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {
-  [pscustomobject]@{ I=[int]$_.InterfaceIndex; A=[string]$_.InterfaceAlias; M=[int]$_.InterfaceMetric; C=[string]$_.ConnectionState } })
-$ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {
+  [pscustomobject]@{ I=[int]$_.InterfaceIndex; A=[string]$_.InterfaceAlias; M=[int]$_.InterfaceMetric; C=[string]$_.ConnectionState; F=[string]$_.Forwarding } })
+$ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.PrefixOrigin -ne 'WellKnown' } | ForEach-Object {
   [pscustomobject]@{ I=[int]$_.InterfaceIndex; IP=[string]$_.IPAddress; P=[int]$_.PrefixLength } })
-ConvertTo-Json -Compress -Depth 4 -InputObject ([pscustomobject]@{ active=(Get-NrmRoutes 'ActiveStore'); persistent=(Get-NrmRoutes 'PersistentStore'); ifs=$ifs; ips=$ips })
+$router = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters' -ErrorAction SilentlyContinue).IPEnableRouter
+$nats = @(Get-NetNat -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ N=[string]$_.Name; P=[string]$_.InternalIPInterfaceAddressPrefix } })
+$task = $false; try { $null = Get-ScheduledTask -TaskName 'ZeroTier Gateway - inoltro IP' -ErrorAction Stop; $task = $true } catch {}
+$cfgPath = Join-Path $env:ProgramData 'ZTGateway\config.json'
+$cfg = if (Test-Path $cfgPath) { [string](Get-Content $cfgPath -Raw) } else { '' }
+ConvertTo-Json -Compress -Depth 4 -InputObject ([pscustomobject]@{ active=(Get-NrmRoutes 'ActiveStore'); persistent=(Get-NrmRoutes 'PersistentStore'); ifs=$ifs; ips=$ips;
+  gw=[pscustomobject]@{ router=$router; nats=$nats; task=$task; cfg=$cfg } })
 "#;
 
-pub fn snapshot() -> Result<(Vec<IfaceInfo>, Vec<RouteInfo>), String> {
+fn parse_gateway(g: &Value) -> GatewayStatus {
+    let cfg_text = s_of(g, "cfg");
+    let cfg: Value = serde_json::from_str(cfg_text.trim().trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
+    GatewayStatus {
+        ip_router: u_of(g, "router") == Some(1),
+        nats: as_array(&g["nats"]).iter().map(|n| (s_of(n, "N"), s_of(n, "P"))).collect(),
+        task: g["task"].as_bool().unwrap_or(false),
+        served: as_array(&cfg["ZtAliases"])
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+        installed: !cfg_text.trim().is_empty(),
+    }
+}
+
+pub fn snapshot() -> Result<Snapshot, String> {
     let out = ps(SNAPSHOT_PS)?;
     let v: Value = serde_json::from_str(out.trim())
         .map_err(|e| format!("Output PowerShell non interpretabile: {e}"))?;
@@ -186,6 +219,11 @@ pub fn snapshot() -> Result<(Vec<IfaceInfo>, Vec<RouteInfo>), String> {
                 name: s_of(o, "A"),
                 metric: u_of(o, "M"),
                 up: s_of(o, "C").eq_ignore_ascii_case("Connected"),
+                forwarding: match s_of(o, "F").as_str() {
+                    "Enabled" => Some(true),
+                    "Disabled" => Some(false),
+                    _ => None,
+                },
                 ipv4: ips
                     .iter()
                     .filter(|a| u_of(a, "I") == idx)
@@ -260,17 +298,78 @@ pub fn snapshot() -> Result<(Vec<IfaceInfo>, Vec<RouteInfo>), String> {
         (parse_ipv4(&a.dest), a.prefix, a.effective_metric())
             .cmp(&(parse_ipv4(&b.dest), b.prefix, b.effective_metric()))
     });
-    Ok((ifaces, routes))
+    let gateway = Some(parse_gateway(&v["gw"]));
+    Ok(Snapshot { ifaces, routes, gateway })
 }
 
 #[allow(dead_code)]
 pub fn list_interfaces() -> Result<Vec<IfaceInfo>, String> {
-    snapshot().map(|s| s.0)
+    snapshot().map(|s| s.ifaces)
 }
 
 #[allow(dead_code)]
 pub fn list_routes() -> Result<Vec<RouteInfo>, String> {
-    snapshot().map(|s| s.1)
+    snapshot().map(|s| s.routes)
+}
+
+// ---------------------------------------------------------------- gateway ZeroTier
+
+pub const GATEWAY_SUPPORTED: bool = true;
+
+/// Lo script zt-gateway.ps1 incluso nell'exe.
+const ZT_GATEWAY_PS1: &str = include_str!("../../extras/zt-gateway.ps1");
+
+fn gateway_args(req: &GatewayRequest) -> String {
+    let mut a = format!("-NetworkId {}", q(&req.network_ids.join(",")));
+    if let Some(p) = &req.physical {
+        a += &format!(" -PhysicalInterface {}", q(p));
+    }
+    if req.no_nat {
+        a += " -NoNat";
+    }
+    a
+}
+
+pub fn preview_gateway_command(req: &GatewayRequest) -> String {
+    match req.validate() {
+        Ok(()) => format!("zt-gateway.ps1 {}", gateway_args(req)),
+        Err(e) => format!("# {e}"),
+    }
+}
+
+/// Esegue lo script incluso, elevato e non interattivo, e restituisce tutto il suo output.
+fn run_gateway_script(args: &str) -> Result<String, String> {
+    let base = temp_base();
+    let script = base.with_extension("zt-gateway.ps1");
+    let log = base.with_extension("gw.log");
+    std::fs::write(&script, ZT_GATEWAY_PS1.as_bytes())
+        .map_err(|e| format!("Impossibile scrivere lo script: {e}"))?;
+    let _ = std::fs::remove_file(&log);
+    let body = format!(
+        "$ErrorActionPreference='Continue'\r\ntry {{ & {} {args} *> {} }} catch {{ \"  [X]  $($_.Exception.Message)\" | Out-File -Append -LiteralPath {} }}\r\n",
+        q(&script.to_string_lossy()),
+        q(&log.to_string_lossy()),
+        q(&log.to_string_lossy()),
+    );
+    let res = launch_elevated(&body);
+    let _ = std::fs::remove_file(&script);
+    res?;
+    let text = read_log(&log).ok_or("Nessun esito: lo script non ha scritto l'output")?;
+    let _ = std::fs::remove_file(&log);
+    if text.lines().any(|l| l.trim_start().starts_with("[X]")) {
+        Err(text)
+    } else {
+        Ok(text)
+    }
+}
+
+pub fn gateway_apply(req: &GatewayRequest) -> Result<String, String> {
+    req.validate()?;
+    run_gateway_script(&gateway_args(req))
+}
+
+pub fn gateway_remove() -> Result<String, String> {
+    run_gateway_script("-Remove")
 }
 
 // ---------------------------------------------------------------- scritture
@@ -364,8 +463,10 @@ mod tests {
     #[test]
     #[ignore]
     fn live_snapshot() {
-        let (i, r) = super::snapshot().unwrap();
-        for x in &i {
+        let s = super::snapshot().unwrap();
+        let (i, r) = (&s.ifaces, &s.routes);
+        println!("GW {:?}", s.gateway);
+        for x in i.iter() {
             println!("IF {:?}", x);
         }
         for x in r.iter().filter(|r| r.dest.starts_with("192.168.")) {

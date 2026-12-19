@@ -7,7 +7,55 @@
 //! - `add_routes(&[req])` (una sola elevazione per più rotte), `delete_route(&route)`
 //! - `set_interface_metric(&iface, metric)`
 
-use crate::model::{format_ipv4, mask_from_prefix, parse_ipv4};
+use crate::model::{format_ipv4, mask_from_prefix, parse_ipv4, IfaceInfo, RouteInfo};
+
+/// Risultato di una lettura completa.
+pub struct Snapshot {
+    pub ifaces: Vec<IfaceInfo>,
+    pub routes: Vec<RouteInfo>,
+    /// Stato del gateway ZeroTier (solo dove supportato).
+    pub gateway: Option<GatewayStatus>,
+}
+
+/// Stato attuale del gateway ZeroTier → LAN (letto senza privilegi).
+#[derive(Clone, Debug, Default)]
+pub struct GatewayStatus {
+    /// IPEnableRouter nel registro.
+    pub ip_router: bool,
+    /// NAT presenti: (nome, prefisso interno).
+    pub nats: Vec<(String, String)>,
+    /// Attività pianificata di riapplicazione all'avvio presente.
+    pub task: bool,
+    /// Schede ZeroTier servite secondo la configurazione salvata dallo script.
+    pub served: Vec<String>,
+    /// Configurazione dello script presente (gateway installato).
+    pub installed: bool,
+}
+
+/// Richiesta di configurazione del gateway.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct GatewayRequest {
+    /// Reti ZeroTier (16 hex) da servire; quelle mancanti vengono unite (join).
+    pub network_ids: Vec<String>,
+    /// Alias della scheda LAN; None = automatica (rotta di default).
+    pub physical: Option<String>,
+    pub no_nat: bool,
+}
+
+impl GatewayRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.network_ids.is_empty() {
+            return Err("Seleziona almeno una rete ZeroTier".into());
+        }
+        for id in &self.network_ids {
+            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("ID rete ZeroTier non valido: '{id}' (16 caratteri esadecimali)"));
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AddRouteRequest {
