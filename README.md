@@ -30,3 +30,15 @@ cargo bundle --release         # target/release/bundle/osx/NetRoute Manager.app
 `extras/zt-gateway.ps1` trasforma un PC Windows in gateway ZeroTier → LAN: inoltro IP, NAT WinNAT (oppure RRAS su Server) e persistenza tramite un'attività pianificata all'avvio. Opzioni `-Status` e `-Remove`.
 
 Autore: Antonino Miccio
+
+## Valori iniziali locali
+
+Il gateway locale e l'elenco *Subnet da far vincere in locale* non sono scritti nel programma. Si leggono da un file sul PC, che l'app aggiorna quando la chiudi:
+
+- Windows: `%APPDATA%\NetRoute\defaults.txt`
+- macOS: `~/Library/Application Support/NetRoute/defaults.txt`
+
+```
+gateway=10.0.0.1
+subnets=10.10.1.0/24, 10.10.2.0/24
+```

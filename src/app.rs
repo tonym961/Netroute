@@ -13,9 +13,37 @@ const ZT_COLOR: Color32 = Color32::from_rgb(230, 150, 40);
 const LOCAL_COLOR: Color32 = Color32::from_rgb(80, 180, 90);
 const ERR_COLOR: Color32 = Color32::from_rgb(225, 75, 65);
 const WARN_COLOR: Color32 = Color32::from_rgb(230, 190, 50);
-const DEFAULT_GW: &str = "10.0.0.1";
-const DEFAULT_TARGETS: &str =
-    "10.10.1.0/24, 10.10.2.0/24, 10.10.3.0/24, 10.10.4.0/24, 10.10.5.0/24";
+/// Valori iniziali (gateway locale e subnet) letti da un file locale, mai nel codice:
+/// Windows `%APPDATA%\NetRoute\defaults.txt`, macOS `~/Library/Application Support/NetRoute/defaults.txt`.
+/// Righe `gateway=a.b.c.d` e `subnets=x.y.z.0/24, ...`. Viene riscritto all'uscita.
+fn defaults_path() -> Option<std::path::PathBuf> {
+    let base = if cfg!(windows) {
+        std::path::PathBuf::from(std::env::var_os("APPDATA")?)
+    } else {
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
+    };
+    Some(base.join("NetRoute").join("defaults.txt"))
+}
+
+fn load_defaults() -> (String, String) {
+    let text = defaults_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(k).and_then(|r| r.trim_start().strip_prefix('=')))
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    (get("gateway"), get("subnets"))
+}
+
+fn save_defaults(gw: &str, subnets: &str) {
+    if let Some(p) = defaults_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, format!("gateway={gw}\nsubnets={subnets}\n"));
+    }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -88,6 +116,7 @@ pub struct NetApp {
 
 impl NetApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (def_gw, def_targets) = load_defaults();
         setup_fonts(&cc.egui_ctx);
         let (tx, rx) = channel();
         let mut app = Self {
@@ -105,16 +134,16 @@ impl NetApp {
             only_interesting: true,
             confirm_delete: None,
             metric_edits: HashMap::new(),
-            f_dest: "10.10.1.0".into(),
+            f_dest: String::new(),
             f_prefix: "24".into(),
-            f_gateway: DEFAULT_GW.into(),
+            f_gateway: def_gw.clone(),
             f_metric: "1".into(),
             f_iface: String::new(),
             f_persistent: true,
             f_split: !net::METRICS_SUPPORTED,
-            check_ip: "10.10.1.10".into(),
-            targets: DEFAULT_TARGETS.into(),
-            targets_gw: DEFAULT_GW.into(),
+            check_ip: String::new(),
+            targets: def_targets,
+            targets_gw: def_gw,
             fix_split: !net::METRICS_SUPPORTED,
             gw_status: None,
             gw_sel: HashSet::new(),
@@ -1000,6 +1029,10 @@ impl NetApp {
 }
 
 impl eframe::App for NetApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        save_defaults(self.targets_gw.trim(), self.targets.trim());
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         let mut job: Option<Job> = None;
