@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 
@@ -25,23 +26,104 @@ fn defaults_path() -> Option<std::path::PathBuf> {
     Some(base.join("NetRoute").join("defaults.txt"))
 }
 
-fn load_defaults() -> (String, String) {
-    let text = defaults_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    let get = |k: &str| {
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix(k).and_then(|r| r.trim_start().strip_prefix('=')))
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default()
-    };
-    (get("gateway"), get("subnets"))
+/// Preferenze utente salvate nel file locale.
+#[derive(Clone, PartialEq)]
+struct Prefs {
+    gateway: String,
+    subnets: String,
+    /// "system" | "light" | "dark"
+    theme: String,
+    zoom: f32,
+    auto_refresh: bool,
+    refresh_secs: u32,
 }
 
-fn save_defaults(gw: &str, subnets: &str) {
-    if let Some(p) = defaults_path() {
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+impl Prefs {
+    fn load() -> Self {
+        let text = defaults_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let get = |k: &str| {
+            text.lines()
+                .find_map(|l| l.trim().strip_prefix(k).and_then(|r| r.trim_start().strip_prefix('=')))
+                .map(|v| v.trim().to_string())
+        };
+        let theme = get("theme").filter(|t| ["system", "light", "dark"].contains(&t.as_str()));
+        Prefs {
+            gateway: get("gateway").unwrap_or_default(),
+            subnets: get("subnets").unwrap_or_default(),
+            theme: theme.unwrap_or_else(|| "system".into()),
+            zoom: get("zoom").and_then(|z| z.parse().ok()).filter(|z: &f32| (0.7..=2.0).contains(z)).unwrap_or(1.0),
+            auto_refresh: get("auto_refresh").map(|v| v != "0" && v != "false").unwrap_or(true),
+            refresh_secs: get("refresh_secs").and_then(|v| v.parse().ok()).filter(|s: &u32| (5..=600).contains(s)).unwrap_or(15),
         }
-        let _ = std::fs::write(p, format!("gateway={gw}\nsubnets={subnets}\n"));
+    }
+
+    fn save(&self) {
+        if let Some(p) = defaults_path() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(
+                p,
+                format!(
+                    "gateway={}\nsubnets={}\ntheme={}\nzoom={:.2}\nauto_refresh={}\nrefresh_secs={}\n",
+                    self.gateway.trim(),
+                    self.subnets.trim(),
+                    self.theme,
+                    self.zoom,
+                    self.auto_refresh as u8,
+                    self.refresh_secs
+                ),
+            );
+        }
+    }
+
+    fn apply(&self, ctx: &egui::Context) {
+        ctx.set_theme(match self.theme.as_str() {
+            "light" => egui::ThemePreference::Light,
+            "dark" => egui::ThemePreference::Dark,
+            _ => egui::ThemePreference::System,
+        });
+        ctx.set_zoom_factor(self.zoom);
+    }
+}
+
+/// Colonne ordinabili della tabella rotte.
+#[derive(PartialEq, Clone, Copy)]
+enum SortCol {
+    Net,
+    Gateway,
+    Iface,
+    Metric,
+    Persistent,
+    Kind,
+}
+
+fn route_key(r: &RouteInfo) -> String {
+    format!("{}|{}|{}", r.cidr(), r.gateway, r.if_name)
+}
+
+/// Data/ora UTC compatta per i nomi file (AAAAMMGG-hhmmss).
+fn stamp_utc() -> String {
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let (days, sod) = (s.div_euclid(86_400), s.rem_euclid(86_400));
+    // Algoritmo civil_from_days (H. Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", sod / 3600, sod % 3600 / 60, sod % 60)
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', ';', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
     }
 }
 
@@ -55,7 +137,8 @@ enum Tab {
 }
 
 enum Job {
-    Refresh,
+    /// true = richiesto dall'utente (mostra lo stato), false = automatico.
+    Refresh(bool),
     Add(Vec<AddRouteRequest>),
     Delete(RouteInfo),
     SetMetric(IfaceInfo, u32),
@@ -66,6 +149,7 @@ enum Job {
 enum Done {
     Snapshot(Result<Snapshot, String>),
     Action(String, Result<String, String>),
+    Probe(String, Result<String, String>),
 }
 
 pub struct NetApp {
@@ -73,6 +157,18 @@ pub struct NetApp {
     ifaces: Vec<IfaceInfo>,
     routes: Vec<RouteInfo>,
     busy: bool,
+    refreshing: bool,
+    manual_refresh: bool,
+    last_refresh: Instant,
+    loaded_once: bool,
+    /// Rotte comparse da poco (evidenziate) e quando.
+    changed: HashMap<String, Instant>,
+    prefs: Prefs,
+    show_settings: bool,
+    probe_busy: bool,
+    probe_out: Option<(String, Result<String, String>)>,
+    sort_col: SortCol,
+    sort_asc: bool,
     tx: Sender<Done>,
     rx: Receiver<Done>,
     status: String,
@@ -116,14 +212,27 @@ pub struct NetApp {
 
 impl NetApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (def_gw, def_targets) = load_defaults();
+        let prefs = Prefs::load();
         setup_fonts(&cc.egui_ctx);
+        prefs.apply(&cc.egui_ctx);
+        let (def_gw, def_targets) = (prefs.gateway.clone(), prefs.subnets.clone());
         let (tx, rx) = channel();
         let mut app = Self {
             tab: if std::env::args().any(|a| a == "--gateway") { Tab::Gateway } else { Tab::Winner },
             ifaces: Vec::new(),
             routes: Vec::new(),
             busy: false,
+            refreshing: false,
+            manual_refresh: false,
+            last_refresh: Instant::now(),
+            loaded_once: false,
+            changed: HashMap::new(),
+            prefs,
+            show_settings: false,
+            probe_busy: false,
+            probe_out: None,
+            sort_col: SortCol::Net,
+            sort_asc: true,
             tx,
             rx,
             status: String::new(),
@@ -154,25 +263,38 @@ impl NetApp {
             gw_confirm_remove: false,
             gw_output: None,
         };
-        app.start(&cc.egui_ctx, Job::Refresh);
+        app.start(&cc.egui_ctx, Job::Refresh(true));
         app
     }
 
     fn start(&mut self, ctx: &egui::Context, job: Job) {
-        if self.busy {
-            return;
+        match &job {
+            Job::Refresh(manual) => {
+                if self.refreshing {
+                    return;
+                }
+                self.refreshing = true;
+                self.manual_refresh = *manual;
+                self.last_refresh = Instant::now();
+                if *manual && !self.keep_status {
+                    self.status = "Lettura rotte e interfacce…".into();
+                    self.status_err = false;
+                }
+            }
+            _ => {
+                if self.busy {
+                    return;
+                }
+                self.busy = true;
+                self.status = "In attesa della conferma amministratore…".into();
+                self.status_err = false;
+            }
         }
-        self.busy = true;
-        self.status = match &job {
-            Job::Refresh => "Lettura rotte e interfacce…".into(),
-            _ => "In attesa della conferma amministratore…".into(),
-        };
-        self.status_err = false;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let done = match job {
-                Job::Refresh => Done::Snapshot(net::snapshot()),
+                Job::Refresh(_) => Done::Snapshot(net::snapshot()),
                 Job::Add(reqs) => {
                     let l = reqs
                         .iter()
@@ -200,34 +322,144 @@ impl NetApp {
         });
     }
 
+    /// Ping o traceroute senza privilegi, su un thread a parte.
+    fn start_probe(&mut self, ctx: &egui::Context, ip: String, trace: bool) {
+        if self.probe_busy {
+            return;
+        }
+        self.probe_busy = true;
+        self.probe_out = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (title, res) = if trace {
+                (format!("Traceroute verso {ip}"), net::traceroute(&ip))
+            } else {
+                (format!("Ping verso {ip}"), net::ping(&ip))
+            };
+            let _ = tx.send(Done::Probe(title, res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Spiega il primo salto del traceroute: gateway locale, ZeroTier o altro.
+    fn probe_verdict(&self, text: &str) -> Option<RichText> {
+        let hops = model::parse_hops(text);
+        if hops.is_empty() {
+            return None;
+        }
+        let Some(&(_, first)) = hops.first() else { return None };
+        let Some(h1) = first else {
+            return Some(RichText::new("⚠ Il primo salto non risponde: non si può dire da che parte esce il traffico.").color(WARN_COLOR));
+        };
+        let h1s = model::format_ipv4(h1);
+        if h1s == self.targets_gw.trim() {
+            return Some(RichText::new(format!("✔ Primo salto {h1s}: il gateway locale. Il traffico esce dalla LAN, non da ZeroTier.")).color(LOCAL_COLOR));
+        }
+        if let Some(i) = self.ifaces.iter().find(|i| i.contains(h1)) {
+            return Some(if i.is_zerotier() {
+                RichText::new(format!("◆ Primo salto {h1s} sulla rete ZeroTier ({}). Il traffico passa da ZeroTier.", i.name)).color(ZT_COLOR)
+            } else {
+                RichText::new(format!("● Primo salto {h1s} su {} (non è il gateway locale impostato).", i.name)).color(WARN_COLOR)
+            });
+        }
+        if hops.len() == 1 {
+            return Some(RichText::new(format!("✔ Destinazione {h1s} raggiunta direttamente.")).color(LOCAL_COLOR));
+        }
+        Some(RichText::new(format!("● Primo salto {h1s}.")).weak())
+    }
+
+    fn ui_probe_result(&self, ui: &mut egui::Ui) {
+        if self.probe_busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Test in corso…");
+            });
+            return;
+        }
+        let Some((title, res)) = &self.probe_out else { return };
+        ui.label(RichText::new(title).strong());
+        match res {
+            Ok(text) => {
+                if title.starts_with("Traceroute") {
+                    if let Some(v) = self.probe_verdict(text) {
+                        ui.label(v);
+                    }
+                }
+                egui::ScrollArea::vertical().id_salt("probeout").max_height(170.0).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut text.as_str()).code_editor().desired_width(f32::INFINITY));
+                });
+            }
+            Err(e) => {
+                ui.label(RichText::new(format!("✖ {e}")).color(ERR_COLOR));
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         let mut refresh = false;
         while let Ok(d) = self.rx.try_recv() {
-            self.busy = false;
             match d {
                 Done::Snapshot(Ok(s)) => {
+                    self.refreshing = false;
+                    // Differenze rispetto alla lettura precedente (solo rotte attive).
+                    let old: HashSet<String> = self.routes.iter().filter(|r| r.active).map(route_key).collect();
+                    let new: HashSet<String> = s.routes.iter().filter(|r| r.active).map(route_key).collect();
+                    let (mut added, mut removed) = (Vec::new(), Vec::new());
+                    if self.loaded_once {
+                        let now = Instant::now();
+                        for k in new.difference(&old) {
+                            self.changed.insert(k.clone(), now);
+                            added.push(k.split('|').take(2).collect::<Vec<_>>().join(" via "));
+                        }
+                        for k in old.difference(&new) {
+                            removed.push(k.split('|').take(2).collect::<Vec<_>>().join(" via "));
+                        }
+                    }
+                    self.changed.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                    self.loaded_once = true;
                     self.ifaces = s.ifaces;
                     self.routes = s.routes;
                     self.gw_status = s.gateway;
                     self.init_gw_selection();
-                    self.metric_edits.clear();
+                    if self.manual_refresh {
+                        self.metric_edits.clear();
+                    }
                     if !self.keep_status {
-                        self.status = format!(
-                            "Aggiornato: {} rotte, {} interfacce",
-                            self.routes.len(),
-                            self.ifaces.len()
-                        );
-                        self.status_err = false;
+                        if !added.is_empty() || !removed.is_empty() {
+                            let mut parts = Vec::new();
+                            if !added.is_empty() {
+                                parts.push(format!("nuove: {}", added.join(", ")));
+                            }
+                            if !removed.is_empty() {
+                                parts.push(format!("sparite: {}", removed.join(", ")));
+                            }
+                            self.status = format!("Rotte cambiate — {}", parts.join("; "));
+                            self.status_err = false;
+                        } else if self.manual_refresh || self.status_err {
+                            self.status = format!(
+                                "Aggiornato: {} rotte, {} interfacce",
+                                self.routes.len(),
+                                self.ifaces.len()
+                            );
+                            self.status_err = false;
+                        }
                     }
                     self.keep_status = false;
                     self.ensure_default_iface();
                 }
                 Done::Snapshot(Err(e)) => {
+                    self.refreshing = false;
                     self.status = format!("Errore lettura: {e}");
                     self.status_err = true;
                     self.keep_status = false;
                 }
+                Done::Probe(title, res) => {
+                    self.probe_busy = false;
+                    self.probe_out = Some((title, res));
+                }
                 Done::Action(label, res) => {
+                    self.busy = false;
                     if label.starts_with("Gateway") {
                         self.gw_output = Some(match &res {
                             Ok(m) => (true, m.clone()),
@@ -252,7 +484,8 @@ impl NetApp {
             }
         }
         if refresh {
-            self.start(ctx, Job::Refresh);
+            self.refreshing = false;
+            self.start(ctx, Job::Refresh(true));
         }
     }
 
@@ -289,19 +522,78 @@ impl NetApp {
 
     // ------------------------------------------------------------ tab Rotte
 
+    fn sort_rows(&self, rows: &mut [usize]) {
+        let rs = &self.routes;
+        rows.sort_by(|&a, &b| {
+            let (x, y) = (&rs[a], &rs[b]);
+            let o = match self.sort_col {
+                SortCol::Net => (model::parse_ipv4(&x.dest), x.prefix).cmp(&(model::parse_ipv4(&y.dest), y.prefix)),
+                SortCol::Gateway => model::parse_ipv4(&x.gateway).cmp(&model::parse_ipv4(&y.gateway)).then_with(|| x.gateway.cmp(&y.gateway)),
+                SortCol::Iface => x.if_name.to_lowercase().cmp(&y.if_name.to_lowercase()),
+                SortCol::Metric => x.effective_metric().unwrap_or(u32::MAX).cmp(&y.effective_metric().unwrap_or(u32::MAX)),
+                SortCol::Persistent => y.persistent.cmp(&x.persistent),
+                SortCol::Kind => x.is_zerotier().cmp(&y.is_zerotier()),
+            };
+            let o = o.then_with(|| (model::parse_ipv4(&x.dest), x.prefix).cmp(&(model::parse_ipv4(&y.dest), y.prefix)));
+            if self.sort_asc { o } else { o.reverse() }
+        });
+    }
+
+    fn rows_text(&self, rows: &[usize], sep: char) -> String {
+        let mut s = ["Rete", "Gateway", "Interfaccia", "Metrica rotta", "Metrica interfaccia", "Metrica effettiva", "Persistente", "Attiva", "Tipo"]
+            .join(&sep.to_string());
+        s.push('\n');
+        for &i in rows {
+            let r = &self.routes[i];
+            let opt = |v: Option<u32>| v.map(|m| m.to_string()).unwrap_or_default();
+            let f = [
+                r.cidr(),
+                r.gateway_display(),
+                r.if_name.clone(),
+                opt(r.metric),
+                opt(r.if_metric),
+                opt(r.effective_metric()),
+                match r.persistent { Some(true) => "sì", Some(false) => "no", None => "" }.to_string(),
+                if r.active { "sì" } else { "no" }.to_string(),
+                if r.is_zerotier() { "ZeroTier" } else { "locale" }.to_string(),
+            ];
+            let f: Vec<String> = if sep == ';' { f.iter().map(|x| csv_field(x)).collect() } else { f.to_vec() };
+            s += &f.join(&sep.to_string());
+            s.push('\n');
+        }
+        s
+    }
+
+    fn export_csv(&self, rows: &[usize]) -> Result<std::path::PathBuf, String> {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or("Cartella utente non trovata")?;
+        let mut dir = std::path::PathBuf::from(home).join("Documents");
+        if !dir.is_dir() {
+            dir = dir.parent().map(|p| p.to_path_buf()).unwrap_or(dir);
+        }
+        let path = dir.join(format!("netroute-rotte-{}.csv", stamp_utc()));
+        // BOM + ';' così Excel in italiano lo apre già in colonne.
+        std::fs::write(&path, format!("\u{feff}{}", self.rows_text(rows, ';'))).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
     fn ui_routes(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Filtro:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(200.0));
-            ui.checkbox(&mut self.only_interesting, "solo 192.168.x / ZeroTier");
+            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("rete, gateway o interfaccia").desired_width(220.0));
+            if !self.filter.is_empty() && ui.small_button("✖").on_hover_text("Svuota filtro").clicked() {
+                self.filter.clear();
+            }
+            ui.checkbox(&mut self.only_interesting, "solo reti private e ZeroTier (senza host /32 e broadcast)");
         });
         let f = self.filter.to_lowercase();
-        let rows: Vec<usize> = self
+        let mut rows: Vec<usize> = self
             .routes
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                (!self.only_interesting || r.dest.starts_with("192.168.") || r.is_zerotier())
+                let interesting = r.is_zerotier()
+                    || (r.prefix < 32 && model::parse_ipv4(&r.dest).map(model::is_private).unwrap_or(false));
+                (!self.only_interesting || interesting)
                     && (f.is_empty()
                         || r.cidr().contains(&f)
                         || r.gateway.to_lowercase().contains(&f)
@@ -309,6 +601,7 @@ impl NetApp {
             })
             .map(|(i, _)| i)
             .collect();
+        self.sort_rows(&mut rows);
 
         // Esito tra rotte attive con lo stesso prefisso.
         let mut groups: HashMap<String, (u32, usize, usize)> = HashMap::new(); // min, quante col min, totale
@@ -324,19 +617,98 @@ impl NetApp {
             }
         }
 
-        ui.label(RichText::new(format!("{} rotte mostrate su {}", rows.len(), self.routes.len())).weak());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} rotte mostrate su {}", rows.len(), self.routes.len())).weak());
+            ui.separator();
+            if ui.button("📋 Copia").on_hover_text("Copia le rotte mostrate (incollabili in Excel)").clicked() {
+                ui.ctx().copy_text(self.rows_text(&rows, '\t'));
+                self.status = format!("Copiate {} rotte negli appunti", rows.len());
+                self.status_err = false;
+            }
+            if ui.button("💾 Esporta CSV").on_hover_text("Salva le rotte mostrate in Documenti").clicked() {
+                match self.export_csv(&rows) {
+                    Ok(p) => {
+                        self.status = format!("Esportato: {}", p.display());
+                        self.status_err = false;
+                    }
+                    Err(e) => {
+                        self.status = format!("Esportazione non riuscita: {e}");
+                        self.status_err = true;
+                    }
+                }
+            }
+            ui.label(RichText::new("tasto destro su una riga per altre azioni").weak().small());
+        });
         ui.separator();
 
         let mut to_delete: Option<usize> = None;
+        let mut goto_winner: Option<String> = None;
+        let mut new_sort: Option<SortCol> = None;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             egui::Grid::new("routes").striped(true).num_columns(8).spacing([16.0, 4.0]).show(ui, |ui| {
-                for h in ["Rete (CIDR)", "Gateway", "Interfaccia", "Metrica (eff.)", "Persistente", "Esito", "Tipo", ""] {
-                    ui.label(RichText::new(h).strong());
+                let heads = [
+                    ("Rete (CIDR)", Some(SortCol::Net)),
+                    ("Gateway", Some(SortCol::Gateway)),
+                    ("Interfaccia", Some(SortCol::Iface)),
+                    ("Metrica (eff.)", Some(SortCol::Metric)),
+                    ("Persistente", Some(SortCol::Persistent)),
+                    ("Esito", None),
+                    ("Tipo", Some(SortCol::Kind)),
+                    ("", None),
+                ];
+                for (h, col) in heads {
+                    match col {
+                        Some(c) => {
+                            let arrow = if self.sort_col == c { if self.sort_asc { " ▲" } else { " ▼" } } else { "" };
+                            if ui
+                                .add(egui::Label::new(RichText::new(format!("{h}{arrow}")).strong()).sense(egui::Sense::click()))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Clic per ordinare")
+                                .clicked()
+                            {
+                                new_sort = Some(c);
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new(h).strong());
+                        }
+                    }
                 }
                 ui.end_row();
                 for &i in &rows {
                     let r = &self.routes[i];
-                    ui.monospace(r.cidr());
+                    let is_new = self.changed.contains_key(&route_key(r));
+                    let net_txt = RichText::new(if is_new { format!("✚ {}", r.cidr()) } else { r.cidr() }).monospace();
+                    let cell = ui.add(
+                        egui::Label::new(if is_new { net_txt.color(LOCAL_COLOR).strong() } else { net_txt })
+                            .sense(egui::Sense::click()),
+                    );
+                    let cell = if is_new { cell.on_hover_text("Rotta comparsa nell'ultimo minuto") } else { cell };
+                    cell.context_menu(|ui| {
+                        if ui.button("🏁 Chi vince per questa rete?").clicked() {
+                            if let Some(n) = model::parse_ipv4(&r.dest) {
+                                goto_winner = Some(model::format_ipv4(model::probe_ip(n, r.prefix)));
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("📋 Copia rete").clicked() {
+                            ui.ctx().copy_text(r.cidr());
+                            ui.close_menu();
+                        }
+                        if ui.button("📋 Copia riga").clicked() {
+                            ui.ctx().copy_text(self.rows_text(&[i], '\t').lines().nth(1).unwrap_or("").to_string());
+                            ui.close_menu();
+                        }
+                        if ui.button("📋 Copia comando di eliminazione").clicked() {
+                            ui.ctx().copy_text(net::preview_delete_command(r));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.add_enabled(!self.busy, egui::Button::new(RichText::new("🗑 Elimina…").color(ERR_COLOR))).clicked() {
+                            to_delete = Some(i);
+                            ui.close_menu();
+                        }
+                    });
                     ui.monospace(r.gateway_display());
                     let ifl = RichText::new(&r.if_name);
                     ui.label(if r.is_zerotier() { ifl.color(ZT_COLOR) } else { ifl });
@@ -372,8 +744,20 @@ impl NetApp {
                 }
             });
         });
+        if let Some(c) = new_sort {
+            if self.sort_col == c {
+                self.sort_asc = !self.sort_asc;
+            } else {
+                self.sort_col = c;
+                self.sort_asc = true;
+            }
+        }
         if let Some(i) = to_delete {
             self.confirm_delete = Some(self.routes[i].clone());
+        }
+        if let Some(ip) = goto_winner {
+            self.check_ip = ip;
+            self.tab = Tab::Winner;
         }
     }
 
@@ -625,9 +1009,21 @@ impl NetApp {
     }
 
     fn ui_winner(&mut self, ui: &mut egui::Ui, job: &mut Option<Job>) {
+        let mut probe: Option<(String, bool)> = None;
         ui.horizontal(|ui| {
             ui.label("Indirizzo IP:");
             ui.add(egui::TextEdit::singleline(&mut self.check_ip).desired_width(160.0));
+            let ip_ok = model::parse_ipv4(&self.check_ip).is_some();
+            if ui.add_enabled(ip_ok && !self.probe_busy, egui::Button::new("📡 Ping")).on_hover_text("ping, 3 pacchetti").clicked() {
+                probe = Some((self.check_ip.trim().to_string(), false));
+            }
+            if ui
+                .add_enabled(ip_ok && !self.probe_busy, egui::Button::new("🧭 Traceroute"))
+                .on_hover_text("primi 5 salti: mostra se il traffico esce dal gateway locale o da ZeroTier")
+                .clicked()
+            {
+                probe = Some((self.check_ip.trim().to_string(), true));
+            }
         });
         ui.add_space(4.0);
         match model::parse_ipv4(&self.check_ip) {
@@ -636,6 +1032,8 @@ impl NetApp {
                 ui.label(RichText::new("Inserisci un IPv4 valido").weak());
             }
         }
+        ui.add_space(4.0);
+        self.ui_probe_result(ui);
 
         ui.add_space(10.0);
         ui.separator();
@@ -669,16 +1067,16 @@ impl NetApp {
         let can_fix = gw_ok && (lan.is_some() || !net::METRICS_SUPPORTED) && !self.busy;
         let mut all_fixes: Vec<AddRouteRequest> = Vec::new();
         ui.add_space(4.0);
-        egui::Grid::new("targets").striped(true).num_columns(6).spacing([16.0, 4.0]).show(ui, |ui| {
-            for h in ["Subnet", "Sonda", "Vince ora", "Via", "Esito", ""] {
+        egui::Grid::new("targets").striped(true).num_columns(7).spacing([16.0, 4.0]).show(ui, |ui| {
+            for h in ["Subnet", "Sonda", "Vince ora", "Via", "Esito", "", ""] {
                 ui.label(RichText::new(h).strong());
             }
             ui.end_row();
             for &(n, p) in &targets {
-                let probe = model::probe_ip(n, p);
+                let probe_ip = model::probe_ip(n, p);
                 ui.monospace(format!("{}/{}", model::format_ipv4(n), p));
-                ui.monospace(model::format_ipv4(probe));
-                let w = model::winner_for(&self.routes, probe);
+                ui.monospace(model::format_ipv4(probe_ip));
+                let w = model::winner_for(&self.routes, probe_ip);
                 let ok = match &w {
                     Some(w) => {
                         let r = &self.routes[w.winner];
@@ -713,6 +1111,14 @@ impl NetApp {
                 } else {
                     ui.label("");
                 }
+                if ui
+                    .add_enabled(!self.probe_busy, egui::Button::new("🧭").small())
+                    .on_hover_text(format!("Traceroute verso {}", model::format_ipv4(probe_ip)))
+                    .clicked()
+                {
+                    self.check_ip = model::format_ipv4(probe_ip);
+                    probe = Some((self.check_ip.clone(), true));
+                }
                 ui.end_row();
             }
         });
@@ -730,7 +1136,10 @@ impl NetApp {
             ui.label(RichText::new("✔ Tutte le subnet passano già dalla via locale.").color(LOCAL_COLOR));
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("Ricorda: il firewall locale deve instradare e permettere il traffico inter-subnet, e il ritorno deve seguire la stessa via (no routing asimmetrico). Verifica con: tracert -d -h 3 <ip>").weak());
+        ui.label(RichText::new("Ricorda: il firewall locale deve instradare e permettere il traffico inter-subnet, e il ritorno deve seguire la stessa via (no routing asimmetrico). Usa 🧭 per verificare il percorso reale.").weak());
+        if let Some((ip, trace)) = probe {
+            self.start_probe(ui.ctx(), ip, trace);
+        }
     }
 
     // ------------------------------------------------------------ tab Gateway ZeroTier
@@ -990,6 +1399,88 @@ impl NetApp {
         }
     }
 
+    // ------------------------------------------------------------ impostazioni
+
+    fn sync_prefs(&mut self) {
+        self.prefs.gateway = self.targets_gw.trim().to_string();
+        self.prefs.subnets = self.targets.trim().to_string();
+    }
+
+    fn ui_settings(&mut self, ctx: &egui::Context) {
+        // Anche Ctrl +/- cambia lo zoom: lo teniamo allineato e lo salviamo all'uscita.
+        self.prefs.zoom = (ctx.zoom_factor() * 100.0).round() / 100.0;
+        if !self.show_settings {
+            return;
+        }
+        let before = self.prefs.clone();
+        let mut open = true;
+        egui::Window::new("⚙ Impostazioni")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.heading("Rete locale");
+                egui::Grid::new("prefs_net").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    ui.label("Gateway locale:");
+                    ui.add(egui::TextEdit::singleline(&mut self.targets_gw).hint_text("es. 10.0.0.1").desired_width(160.0));
+                    ui.end_row();
+                    ui.label("Subnet da far vincere\nin locale:");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.targets)
+                            .hint_text("es. 10.10.1.0/24, 10.10.2.0/24")
+                            .desired_rows(2)
+                            .desired_width(300.0),
+                    );
+                    ui.end_row();
+                });
+                if !self.targets_gw.trim().is_empty() && model::parse_ipv4(&self.targets_gw).is_none() {
+                    ui.label(RichText::new("Gateway non valido").color(ERR_COLOR));
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.heading("Aspetto");
+                ui.horizontal(|ui| {
+                    ui.label("Tema:");
+                    ui.radio_value(&mut self.prefs.theme, "system".to_string(), "come il sistema");
+                    ui.radio_value(&mut self.prefs.theme, "light".to_string(), "chiaro");
+                    ui.radio_value(&mut self.prefs.theme, "dark".to_string(), "scuro");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Dimensione testo:");
+                    ui.add(egui::Slider::new(&mut self.prefs.zoom, 0.8..=1.6).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                    if ui.small_button("100%").clicked() {
+                        self.prefs.zoom = 1.0;
+                    }
+                });
+                ui.label(RichText::new("Anche Ctrl + / Ctrl − / Ctrl 0 cambiano la dimensione.").weak().small());
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.heading("Aggiornamento");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.prefs.auto_refresh, "Rileggi rotte e interfacce ogni");
+                    ui.add_enabled(self.prefs.auto_refresh, egui::DragValue::new(&mut self.prefs.refresh_secs).range(5..=600).suffix(" s"));
+                });
+                ui.label(RichText::new("Solo con la finestra in primo piano. F5 aggiorna subito. Le rotte nuove sono evidenziate con ✚ per un minuto.").weak().small());
+
+                ui.add_space(6.0);
+                ui.separator();
+                if let Some(p) = defaults_path() {
+                    ui.label(RichText::new(format!("Salvate solo su questo PC: {}", p.display())).weak().small());
+                }
+            });
+        self.show_settings = open;
+        self.sync_prefs();
+        if self.prefs != before {
+            if self.prefs.theme != before.theme || self.prefs.zoom != before.zoom {
+                self.prefs.apply(ctx);
+            }
+            self.prefs.save();
+        }
+    }
+
     // ------------------------------------------------------------ conferma eliminazione
 
     fn ui_confirm_delete(&mut self, ctx: &egui::Context, job: &mut Option<Job>) {
@@ -1030,12 +1521,30 @@ impl NetApp {
 
 impl eframe::App for NetApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        save_defaults(self.targets_gw.trim(), self.targets.trim());
+        self.sync_prefs();
+        self.prefs.save();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         let mut job: Option<Job> = None;
+
+        // F5 = aggiorna; aggiornamento automatico solo con la finestra in primo piano.
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            job = Some(Job::Refresh(true));
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if self.prefs.auto_refresh
+            && focused
+            && !self.refreshing
+            && !self.busy
+            && self.last_refresh.elapsed() >= Duration::from_secs(self.prefs.refresh_secs as u64)
+        {
+            job = job.or(Some(Job::Refresh(false)));
+        }
+        if self.prefs.auto_refresh {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
@@ -1044,10 +1553,14 @@ impl eframe::App for NetApp {
                 ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
                 ui.label(RichText::new(format!("· {}", net::PLATFORM)).weak());
                 ui.separator();
-                if ui.add_enabled(!self.busy, egui::Button::new("🔄 Aggiorna")).clicked() {
-                    job = Some(Job::Refresh);
+                if ui
+                    .add_enabled(!self.refreshing, egui::Button::new("🔄 Aggiorna"))
+                    .on_hover_text("F5")
+                    .clicked()
+                {
+                    job = Some(Job::Refresh(true));
                 }
-                if self.busy {
+                if self.busy || self.refreshing {
                     ui.spinner();
                 }
                 ui.separator();
@@ -1056,14 +1569,28 @@ impl eframe::App for NetApp {
                 ui.selectable_value(&mut self.tab, Tab::Ifaces, "🔌 Interfacce");
                 ui.selectable_value(&mut self.tab, Tab::Add, "➕ Aggiungi rotta");
                 ui.selectable_value(&mut self.tab, Tab::Gateway, "🌐 Gateway ZeroTier");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⚙").on_hover_text("Impostazioni").clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                });
             });
             ui.add_space(4.0);
         });
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.add_space(3.0);
-            let t = RichText::new(&self.status);
-            ui.label(if self.status_err { t.color(ERR_COLOR) } else { t });
+            ui.horizontal(|ui| {
+                let t = RichText::new(&self.status);
+                ui.label(if self.status_err { t.color(ERR_COLOR) } else { t });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.loaded_once {
+                        let s = self.last_refresh.elapsed().as_secs();
+                        let auto = if self.prefs.auto_refresh { format!(" · automatico ogni {} s", self.prefs.refresh_secs) } else { String::new() };
+                        ui.label(RichText::new(format!("letto {s} s fa{auto}")).weak().small());
+                    }
+                });
+            });
             if !self.log.is_empty() {
                 egui::CollapsingHeader::new(format!("Registro operazioni ({})", self.log.len()))
                     .id_salt("log")
@@ -1094,6 +1621,7 @@ impl eframe::App for NetApp {
 
         self.ui_confirm_delete(ctx, &mut job);
         self.ui_confirm_gw_remove(ctx, &mut job);
+        self.ui_settings(ctx);
         if let Some(j) = job {
             self.start(ctx, j);
         }

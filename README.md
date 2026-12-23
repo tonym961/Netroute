@@ -31,9 +31,9 @@ cargo bundle --release         # target/release/bundle/osx/NetRoute Manager.app
 
 Autore: Antonino Miccio
 
-## Valori iniziali locali
+## Impostazioni locali
 
-Il gateway locale e l'elenco *Subnet da far vincere in locale* non sono scritti nel programma. Si leggono da un file sul PC, che l'app aggiorna quando la chiudi:
+Gateway locale, subnet e preferenze non sono scritti nel programma: stanno in un file sul PC, che l'app aggiorna quando cambi le impostazioni o la chiudi:
 
 - Windows: `%APPDATA%\NetRoute\defaults.txt`
 - macOS: `~/Library/Application Support/NetRoute/defaults.txt`
@@ -41,4 +41,8 @@ Il gateway locale e l'elenco *Subnet da far vincere in locale* non sono scritti 
 ```
 gateway=10.0.0.1
 subnets=10.10.1.0/24, 10.10.2.0/24
+theme=system
+zoom=1.00
+auto_refresh=1
+refresh_secs=15
 ```

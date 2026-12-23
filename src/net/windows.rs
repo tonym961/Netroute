@@ -478,3 +478,26 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------- test percorso (senza admin)
+
+fn run_cmd(cmdline: &str) -> Result<String, String> {
+    let out = Command::new("cmd")
+        .args(["/d", "/c", &format!("chcp 65001>nul & {cmdline}")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Impossibile avviare il comando: {e}"))?;
+    let mut s = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    s.push_str(&String::from_utf8_lossy(&out.stderr).replace('\r', ""));
+    Ok(s.trim().to_string())
+}
+
+pub fn ping(ip: &str) -> Result<String, String> {
+    let ip = parse_ipv4(ip).map(crate::model::format_ipv4).ok_or("IP non valido")?;
+    run_cmd(&format!("ping -n 3 -w 1000 {ip}"))
+}
+
+pub fn traceroute(ip: &str) -> Result<String, String> {
+    let ip = parse_ipv4(ip).map(crate::model::format_ipv4).ok_or("IP non valido")?;
+    run_cmd(&format!("tracert -d -h 5 -w 1000 {ip}"))
+}

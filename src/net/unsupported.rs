@@ -44,3 +44,9 @@ pub fn gateway_apply(_req: &GatewayRequest) -> Result<String, String> {
 pub fn gateway_remove() -> Result<String, String> {
     Err("Gateway ZeroTier disponibile per ora solo su Windows".into())
 }
+pub fn ping(_ip: &str) -> Result<String, String> {
+    Err(NO.into())
+}
+pub fn traceroute(_ip: &str) -> Result<String, String> {
+    Err(NO.into())
+}

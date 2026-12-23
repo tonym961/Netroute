@@ -312,3 +312,49 @@ mod tests {
         assert_eq!(h[0].1, 25);
     }
 }
+
+/// Reti private RFC 1918 (10/8, 172.16/12, 192.168/16) e CGNAT 100.64/10.
+pub fn is_private(ip: u32) -> bool {
+    ip >> 24 == 10 || ip >> 20 == 0xAC1 || ip >> 16 == 0xC0A8 || ip >> 22 == 0x191
+}
+
+/// Salti di un traceroute (Windows `tracert -d` o macOS `traceroute -n`): (numero, IP se ha risposto).
+pub fn parse_hops(text: &str) -> Vec<(u32, Option<u32>)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut tok = line.split_whitespace();
+        let Some(n) = tok.next().and_then(|t| t.parse::<u32>().ok()) else { continue };
+        if n == 0 || n > 64 {
+            continue;
+        }
+        let ip = line
+            .split(|c: char| c.is_whitespace() || c == '[' || c == ']' || c == '(' || c == ')')
+            .filter_map(parse_ipv4)
+            .last();
+        out.push((n, ip));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests_probe {
+    use super::*;
+
+    #[test]
+    fn hops_windows_and_mac() {
+        let win = "Rilevamento instradamento verso 10.10.1.10 su un massimo di 5 punti di passaggio\n\n  1    <1 ms    <1 ms    <1 ms  10.0.0.1\n  2     1 ms     1 ms     1 ms  10.10.1.10\n\nRilevamento completato.\n";
+        assert_eq!(parse_hops(win), vec![(1, parse_ipv4("10.0.0.1")), (2, parse_ipv4("10.10.1.10"))]);
+        let mac = "traceroute to 10.10.1.10 (10.10.1.10), 5 hops max, 52 byte packets\n 1  10.147.17.1  12.1 ms\n 2  *\n";
+        assert_eq!(parse_hops(mac), vec![(1, parse_ipv4("10.147.17.1")), (2, None)]);
+    }
+
+    #[test]
+    fn private_ranges() {
+        for p in ["10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.0.1", "100.64.0.1"] {
+            assert!(is_private(parse_ipv4(p).unwrap()), "{p}");
+        }
+        for p in ["172.32.0.1", "8.8.8.8", "224.0.0.1"] {
+            assert!(!is_private(parse_ipv4(p).unwrap()), "{p}");
+        }
+    }
+}

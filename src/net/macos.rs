@@ -372,3 +372,22 @@ pub fn gateway_apply(_req: &GatewayRequest) -> Result<String, String> {
 pub fn gateway_remove() -> Result<String, String> {
     Err("Gateway ZeroTier disponibile per ora solo su Windows".into())
 }
+
+// ---------------------------------------------------------------- test percorso (senza admin)
+
+fn run_probe(bin: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(bin).args(args).output().map_err(|e| format!("Impossibile avviare {bin}: {e}"))?;
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok(s.trim().to_string())
+}
+
+pub fn ping(ip: &str) -> Result<String, String> {
+    let ip = parse_ipv4(ip).map(format_ipv4).ok_or("IP non valido")?;
+    run_probe("/sbin/ping", &["-c", "3", "-t", "4", &ip])
+}
+
+pub fn traceroute(ip: &str) -> Result<String, String> {
+    let ip = parse_ipv4(ip).map(format_ipv4).ok_or("IP non valido")?;
+    run_probe("/usr/sbin/traceroute", &["-n", "-m", "5", "-q", "1", "-w", "1", &ip])
+}
